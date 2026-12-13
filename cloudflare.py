@@ -495,3 +495,283 @@ class Zone(object):
                 raise Exception(
                     "Unknown action {0} for record {1}", op["action"], str(op["record"])
                 )
+
+
+# ---------------------------------------------------------------------------------------------
+# Rules and zone settings (Rulesets API)
+# ---------------------------------------------------------------------------------------------
+#
+# cloudflare.manage_zone_rules manages the rules of the listed ruleset phases and the listed zone
+# settings. The pillar uses the same shape as the DNS state, so one zone entry can carry records,
+# rules and settings:
+#
+#   cloudflare:
+#     example.com:
+#       api_token: ...           # needs Zone WAF Edit, Zone Settings Edit (+ Config/Cache Rules
+#       zone_id: ...             # Edit for those phases); records: optional, see manage_zone_records
+#       rules:
+#         http_request_firewall_custom:
+#           - description: block admin from outside the office
+#             action: block
+#             expression: (starts_with(http.request.uri.path, "/admin") and not ip.src in $office)
+#         http_ratelimit: []     # listed and empty: the phase must have no rules
+#       settings:
+#         ssl: strict
+#         min_tls_version: "1.2"
+#
+# Only what is listed is managed: a phase that is not under rules: and a setting that is not under
+# settings: are never read or changed. A listed phase is replaced as a whole (one PUT, atomic), so
+# rules added in the dashboard to a managed phase are removed by the next apply; test=True shows it.
+#
+# Rules are matched to the live ones by description (execute rules without one: by the managed
+# ruleset id they run), so a matched rule keeps its Cloudflare id. Descriptions must be unique per
+# phase. Rule fields are the API fields; an export of the live rules is the easiest start.
+
+CF_API = "https://api.cloudflare.com/client/v4"
+RULE_PHASES = (
+    "http_request_dynamic_redirect",
+    "http_request_transform",
+    "http_request_late_transform",
+    "http_config_settings",
+    "http_request_origin",
+    "http_request_firewall_custom",
+    "http_ratelimit",
+    "http_request_firewall_managed",
+    "http_request_cache_settings",
+    "http_response_headers_transform",
+    "http_response_compression",
+    "http_custom_errors",
+    "http_log_custom_fields",
+    "http_response_firewall_managed",
+)
+# Server-side fields of a rule, not configuration; dropped at the rule's top level only. Deeper ids
+# are configuration: action_parameters.id (the managed ruleset an execute rule runs) and the rule
+# ids in its overrides.
+RULE_VOLATILE = ("id", "ref", "version", "last_updated", "created_on", "modified_on")
+
+
+def _cf_request(zone, method, path, body=None):
+    """Cloudflare API call with the zone's credentials. Returns the parsed body, None on 404."""
+    if zone.get("api_token"):
+        headers = {"Authorization": "Bearer {0}".format(zone["api_token"])}
+    else:
+        headers = {"X-Auth-Email": zone["auth_email"], "X-Auth-Key": zone["auth_key"]}
+    logger.info("Sending request: %s %s", method, path)
+    resp = requests.request(method, CF_API + path, headers=headers, json=body, timeout=60)
+    if resp.status_code == 404 and method == "GET":
+        return None
+    if not resp.ok:
+        raise Exception("{0} {1}: HTTP {2}: {3}".format(method, path, resp.status_code, resp.text[:500]))
+    return resp.json()
+
+
+def _rule_key(rule):
+    desc = (rule.get("description") or "").strip()
+    if desc:
+        return desc
+    rid = (rule.get("action_parameters") or {}).get("id")
+    if rule.get("action") == "execute" and rid:
+        return "(execute ruleset {0})".format(rid)
+    return None
+
+
+def _rule_cmp(rule):
+    """Comparable form: no server-side fields, no empty values, expression without line breaks and
+    line-edge spaces (spaces inside quoted strings stay), enabled defaults to true."""
+    def clean(v):
+        if isinstance(v, dict):
+            return {k: clean(x) for k, x in v.items() if x not in (None, "", [], {})}
+        if isinstance(v, list):
+            return [clean(x) for x in v]
+        return v
+    r = clean({k: v for k, v in rule.items() if k not in RULE_VOLATILE})
+    if isinstance(r.get("expression"), str):
+        r["expression"] = " ".join(l.strip() for l in r["expression"].splitlines() if l.strip())
+    r.setdefault("enabled", True)
+    return r
+
+
+def _is_default(v):
+    """false, 0, or an object made only of those (like logging: {enabled: false})."""
+    if isinstance(v, dict):
+        return all(_is_default(x) for x in v.values())
+    return v is False or (v == 0 and not isinstance(v, bool))
+
+
+def _drop_defaults(live, desired):
+    """Live fields the pillar leaves out and that hold a default (false, 0) are what Cloudflare
+    fills in by itself, not a difference."""
+    if not isinstance(live, dict) or not isinstance(desired, dict):
+        return live
+    out = {}
+    for k, v in live.items():
+        if k not in desired:
+            if _is_default(v):
+                continue
+            out[k] = v
+        else:
+            out[k] = _drop_defaults(v, desired[k])
+    return out
+
+
+def _rules_problems(phase, rules):
+    """Pillar mistakes that make a phase unsafe to apply."""
+    problems = []
+    if phase not in RULE_PHASES:
+        return ["unknown phase {0}".format(phase)]
+    if not isinstance(rules, list):
+        return ["{0}: rules must be a list (an empty list removes all rules)".format(phase)]
+    seen = set()
+    for n, r in enumerate(rules, 1):
+        if not isinstance(r, dict) or not r.get("action") or not r.get("expression"):
+            problems.append("{0} #{1}: action and expression are required".format(phase, n))
+            continue
+        key = _rule_key(r)
+        if key is None:
+            problems.append("{0} #{1}: description is required (rules are matched by it)".format(phase, n))
+        elif key in seen:
+            problems.append("{0} #{1}: {2!r} is used twice (rules are matched by description; execute rules "
+                            "of the same managed ruleset each need their own description)".format(phase, n, key))
+        seen.add(key)
+    return problems
+
+
+def _rules_changes(live, desired):
+    """Readable lines for what turns the live rules into the desired ones; [] if equal."""
+    lines = []
+    lk, seen = [], set()
+    for i, r in enumerate(live, 1):
+        k = _rule_key(r) or "(no description #{0})".format(i)
+        if k in seen:
+            k = "{0} (duplicate #{1})".format(k, i)  # never matched: shown as removed, PUT drops it
+        seen.add(k)
+        lk.append(k)
+    dk = [_rule_key(r) for r in desired]
+    lmap = dict(zip(lk, live))
+    for pos, (k, r) in enumerate(zip(dk, desired), 1):
+        if k not in lmap:
+            lines.append("+ #{0} {1!r}: {2} {3}".format(pos, k, r.get("action"), _rule_cmp(r).get("expression")))
+            continue
+        b = _rule_cmp(r)
+        a = _drop_defaults(_rule_cmp(lmap[k]), b)
+        for field in sorted(set(a) | set(b)):
+            if field == "expression" and a.get(field) != b.get(field):
+                lines.append("~ #{0} {1!r} expression was: {2}".format(pos, k, a.get(field)))
+                lines.append("~ #{0} {1!r} expression now: {2}".format(pos, k, b.get(field)))
+            elif a.get(field) != b.get(field):
+                lines.append("~ #{0} {1!r} {2}: {3} -> {4}".format(
+                    pos, k, field, json.dumps(a.get(field), default=str), json.dumps(b.get(field), default=str)))
+    for k in lk:
+        if k not in dk:
+            lines.append("- {0!r}: {1} {2}".format(k, lmap[k].get("action"), _rule_cmp(lmap[k]).get("expression")))
+    kept_live = [k for k in lk if k in dk]
+    kept_desired = [k for k in dk if k in lmap]
+    if kept_live != kept_desired:
+        lines.append("order: " + ", ".join(repr(k) for k in kept_desired))
+    return lines
+
+
+def _put_body(live, desired):
+    """Desired rules for a PUT; a rule that matches a live one carries its id, so it is updated in
+    place instead of being recreated."""
+    ids = {}
+    for r in live:
+        k = _rule_key(r)
+        if k and k not in ids:
+            ids[k] = r.get("id")
+    body = []
+    for r in desired:
+        r = dict(r)
+        for f in RULE_VOLATILE:
+            r.pop(f, None)
+        if ids.get(_rule_key(r)):
+            r["id"] = ids[_rule_key(r)]
+        body.append(r)
+    return {"rules": body}
+
+
+def manage_zone_rules(name, zone):
+    '''
+    Manage ruleset phases (rules:) and zone settings (settings:) of a Cloudflare zone.
+    See the comment above RULE_PHASES for the pillar format.
+
+    .. code-block:: yaml
+
+        example.com_rules:
+          cloudflare.manage_zone_rules:
+            - name: example.com
+            - zone: {{ pillar["cloudflare"]["example.com"]|yaml }}
+    '''
+    ret = {"name": name, "changes": {}, "result": None, "comment": ""}
+    test = __opts__["test"]
+    rules = zone.get("rules") or {}
+    settings = zone.get("settings") or {}
+
+    if not zone.get("api_token") and not (zone.get("auth_email") and zone.get("auth_key")):
+        ret.update(result=False, comment="Either api_token or auth_email and auth_key must be provided")
+        return ret
+    if not isinstance(rules, dict) or not isinstance(settings, dict):
+        ret.update(result=False, comment="rules and settings must be mappings")
+        return ret
+    problems = [p for phase, rs in rules.items() for p in _rules_problems(phase, rs)]
+    if problems:
+        ret.update(result=False, comment="Pillar problems, nothing changed:\n" + "\n".join(problems))
+        return ret
+
+    try:
+        found = _cf_request(zone, "GET", "/zones/{0}".format(zone["zone_id"]))
+        if not found or found["result"]["name"] != name:
+            raise Exception("zone_id {0} is not zone {1}".format(zone["zone_id"], name))
+
+        todo = []  # (kind, key, payload)
+        for key in sorted(settings):
+            cur = _cf_request(zone, "GET", "/zones/{0}/settings/{1}".format(zone["zone_id"], key))
+            if cur is None:
+                raise Exception("setting {0}: not found (unknown or not offered on this plan)".format(key))
+            live_value, want = cur["result"]["value"], settings[key]
+            if type(live_value) is not type(want):
+                raise Exception("setting {0}: pillar value {1!r} is {2}, Cloudflare uses {3} ({4!r}); "
+                                "quote it in YAML".format(key, want, type(want).__name__, type(live_value).__name__, live_value))
+            if live_value != want:
+                if cur["result"].get("editable") is False:
+                    raise Exception("setting {0}: not editable on this plan".format(key))
+                ret["changes"].setdefault("settings", {})[key] = {"old": cur["result"]["value"], "new": settings[key]}
+                todo.append(("setting", key, {"value": settings[key]}))
+        for phase in [p for p in RULE_PHASES if p in rules]:
+            cur = _cf_request(zone, "GET", "/zones/{0}/rulesets/phases/{1}/entrypoint".format(zone["zone_id"], phase))
+            live = ((cur or {}).get("result") or {}).get("rules") or []
+            lines = _rules_changes(live, rules[phase])
+            if lines:
+                ret["changes"].setdefault("rules", {})[phase] = lines
+                todo.append(("phase", phase, _put_body(live, rules[phase])))
+    except Exception as err:
+        ret.update(result=False, comment="Reading the zone failed, nothing changed: {0}".format(err))
+        return ret
+
+    if not todo:
+        ret.update(result=True, comment="Rules and settings of {0} are up to date.".format(name))
+        return ret
+    if test:
+        ret.update(result=None, comment="{0}: {1} phase(s)/setting(s) would be changed.".format(name, len(todo)))
+        return ret
+
+    done = []
+    for kind, key, payload in todo:
+        try:
+            if kind == "setting":
+                _cf_request(zone, "PATCH", "/zones/{0}/settings/{1}".format(zone["zone_id"], key), payload)
+            else:
+                _cf_request(zone, "PUT", "/zones/{0}/rulesets/phases/{1}/entrypoint".format(zone["zone_id"], key), payload)
+            done.append(key)
+        except Exception as err:
+            for section in ("settings", "rules"):  # report only what was really changed
+                for k in list(ret["changes"].get(section, {})):
+                    if k not in done:
+                        del ret["changes"][section][k]
+                if section in ret["changes"] and not ret["changes"][section]:
+                    del ret["changes"][section]
+            ret.update(result=False, comment="Applied: {0}. Failed on {1}: {2}. Not applied: {3}.".format(
+                ", ".join(done) or "nothing", key, err, ", ".join(k for _, k, _ in todo[len(done) + 1:]) or "nothing"))
+            return ret
+    ret.update(result=True, comment="{0}: changed {1}.".format(name, ", ".join(done)))
+    return ret

@@ -69,6 +69,56 @@ Use salt PGP renderer if you can to encrypt the auth key:
 
 * https://docs.saltstack.com/en/latest/ref/renderers/all/salt.renderers.gpg.html
 
+### Managing rules and zone settings
+
+`cloudflare.manage_zone_rules` manages the rules of ruleset phases (WAF custom rules, rate
+limiting, managed rulesets, cache, redirect, origin, configuration and transform rules) and zone
+settings, through the Rulesets API. It takes the same zone dict as `manage_zone_records`, so one
+pillar entry can hold `records`, `rules` and `settings`:
+
+```yaml
+cloudflare:
+  example.com:
+    api_token: token with Zone WAF Edit and Zone Settings Edit
+    zone_id: 0101deadbeefdeadbeefdeadbeefdead
+    rules:
+      http_request_firewall_custom:
+        - description: block admin from outside the office
+          action: block
+          expression: (starts_with(http.request.uri.path, "/admin") and not ip.src in $office)
+      http_ratelimit: []
+    settings:
+      ssl: strict
+      min_tls_version: "1.2"
+```
+
+```yaml
+example.com_rules:
+  cloudflare.manage_zone_rules:
+    - name: example.com
+    - zone: {{ pillar["cloudflare"]["example.com"]|yaml }}
+```
+
+* Phases: `http_request_dynamic_redirect`, `http_request_transform`, `http_request_late_transform`,
+  `http_config_settings`, `http_request_origin`, `http_request_firewall_custom`, `http_ratelimit`,
+  `http_request_firewall_managed`, `http_request_cache_settings`, `http_response_headers_transform`,
+  `http_response_compression`, `http_custom_errors`, `http_log_custom_fields`,
+  `http_response_firewall_managed`.
+* Setting values must have the API's type: quote `"on"`, `"off"` and `"1.2"` in YAML.
+* Only what is listed is managed. A phase missing under `rules` and a setting missing under
+  `settings` are never read or changed. A listed phase is replaced as a whole with one PUT, so a
+  rule added in the dashboard to a managed phase is removed by the next apply. An empty list
+  means "no rules in this phase".
+* Rules are matched to the live ones by `description` (execute rules without one: by the managed
+  ruleset id in `action_parameters.id`), so a matched rule keeps its Cloudflare id. Descriptions
+  must be unique per phase; the state refuses to run otherwise.
+* Rule fields are the API fields. The easiest start is an export of the live rules with the
+  volatile fields (`id`, `ref`, `version`, `last_updated`) of each rule left out; ids inside
+  `action_parameters` (managed ruleset, override rules) are configuration and must stay.
+* `test=True` reads the zone and shows the changes per phase and setting, without writing.
+* Nothing is written when the pillar has problems (unknown phase, missing or repeated
+  description, missing action or expression) or when reading the zone fails.
+
 Run the state in dry run mode:
 
 ```
